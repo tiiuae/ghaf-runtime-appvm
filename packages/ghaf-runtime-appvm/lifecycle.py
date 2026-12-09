@@ -37,13 +37,10 @@ def verify_app(app, system):
     out = app["outPath"]
     if not STORE_PATH.fullmatch(out) or out.endswith(".drv"):
         raise ValueError("expected an exact output store path")
-    entry = Path(app["entryPoint"])
-    if (
-        entry.parent != Path(out) / "bin"
-        or not re.fullmatch(r"[a-zA-Z0-9+._=-]+", entry.name)
-        or str(entry) != app["entryPoint"]
-        or entry.name in (".", "..")
-    ):
+    entry = re.fullmatch(
+        re.escape(out) + r"/bin/([a-zA-Z0-9+._=-]+)", app["entryPoint"]
+    )
+    if entry is None or entry.group(1) in (".", ".."):
         raise ValueError("invalid application entry point")
 
 
@@ -151,9 +148,9 @@ class Host:
             if row["system"] == self.config["system"]
         }
 
-    def slots(self, records):
+    def free_slot(self, records):
         used = {item["vm"] for item in records.values()}
-        return [vm for vm in self.config["slots"] if vm not in used]
+        return next((vm for vm in self.config["slots"] if vm not in used), None)
 
     def check(self, app, records):
         rec = records.get(app["id"])
@@ -176,7 +173,8 @@ class Host:
             "freeBytes": free,
             "enoughSpace": result["requiredBytes"] is not None
             and free >= result["requiredBytes"],
-            "slotAvailable": app["id"] in records or bool(self.slots(records)),
+            "slotAvailable": app["id"] in records
+            or self.free_slot(records) is not None,
         }
 
     def request(self, vm, message):
@@ -277,13 +275,13 @@ class Host:
                 rec = records.get(app_id)
                 app = self.lookup(records, app_id, app["outPath"])
                 if rec is None:
-                    slots = self.slots(records)
-                    if not slots:
+                    vm = self.free_slot(records)
+                    if vm is None:
                         raise ValueError("no free AppVM slots")
                     rec = records[app_id] = {
                         "app": app,
                         "state": "installing",
-                        "vm": slots[0],
+                        "vm": vm,
                         "generation": uuid.uuid4().hex,
                     }
                     write_json(self.state, records)
@@ -389,13 +387,11 @@ def snapshot_requirement(result, sizes):
 
 def snapshot_complete(output):
     snapshot = PRIVATE_STORE / "app-base"
-    if snapshot.exists():
-        if (snapshot / "output").read_text() != output:
-            raise ValueError(
-                "saved dependencies belong to a different application output"
-            )
-        return True
-    return False
+    if not snapshot.exists():
+        return False
+    if (snapshot / "output").read_text() != output:
+        raise ValueError("saved dependencies belong to a different application output")
+    return True
 
 
 def base_paths(closure):
@@ -437,6 +433,11 @@ NIX = (
 )
 
 
+def registered_closure(output):
+    result = run(*NIX, "path-info", "--recursive", output, stdout=subprocess.PIPE)
+    return result.stdout.splitlines()
+
+
 def guest_closure(app):
     # A previous interrupted copy is discarded before measuring the free space for its retry.
     staging = PRIVATE_STORE / "app-base.new"
@@ -459,9 +460,7 @@ def guest_closure(app):
         if os.path.lexists(path)
     }
     if app["outPath"] in local:
-        closure = run(
-            *NIX, "path-info", "--recursive", app["outPath"], stdout=subprocess.PIPE
-        ).stdout.splitlines()
+        closure = registered_closure(app["outPath"])
         if all(path in local for path in closure):
             result = {
                 "availability": "available",
@@ -504,9 +503,7 @@ def install_output(app):
             "--stdin",
             input="\n".join(item["path"] for item in paths),
         )
-    closure = run(
-        *NIX, "path-info", "--recursive", app["outPath"], stdout=subprocess.PIPE
-    ).stdout.splitlines()
+    closure = registered_closure(app["outPath"])
     # Older guests kept the Nix database across upgrades even when base files disappeared.
     missing = [path for path in closure if not os.path.lexists(path)]
     if missing:
