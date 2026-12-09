@@ -97,7 +97,7 @@ def cache_fields(url):
         with urllib.request.urlopen(request, timeout=10) as response:
             data = response.read(1024 * 1024 + 1)
     except urllib.error.HTTPError as error:
-        if error.code == 404 or error.code == 410:
+        if error.code in (404, 410):
             raise FileNotFoundError(url) from error
         raise
     except urllib.error.URLError as error:
@@ -165,9 +165,11 @@ class BinaryCaches:
         return ("unreachable" if offline else "missing"), None, [], 0, None
 
     def closure(self, root, base, local=None):
+        local_refs = local or {}
+
         def lookup(path):
-            if local is not None and path in local:
-                return "available", None, local[path], 0, 0
+            if path in local_refs:
+                return "available", None, local_refs[path], 0, 0
             return self.lookup(path)
 
         frontier = {validate_path(root)} - base
@@ -179,9 +181,7 @@ class BinaryCaches:
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
             while frontier:
                 paths = sorted(frontier)
-                if self.caches is None and (
-                    local is None or any(p not in local for p in paths)
-                ):
+                if self.caches is None and any(p not in local_refs for p in paths):
                     self.connect()
                 frontier = set()
                 for path, (status, cache, refs, nar_size, file_size) in zip(
@@ -195,26 +195,23 @@ class BinaryCaches:
                     size += nar_size
                     compressed_sizes.append(file_size)
                 frontier.difference_update(graph)
-        status = (
-            "missing"
-            if "missing" in problems.values()
-            else "unreachable"
-            if problems
-            else "available"
-        )
-        result = {
-            "availability": status,
-            "closureSize": None if problems else size,
-            "downloadSize": None
-            if problems or None in compressed_sizes
-            else sum(compressed_sizes),
-            "paths": []
-            if problems
-            else [
+        if problems:
+            status = "missing" if "missing" in problems.values() else "unreachable"
+            size = download_size = None
+            downloads = []
+        else:
+            status = "available"
+            download_size = None if None in compressed_sizes else sum(compressed_sizes)
+            downloads = [
                 {"path": path, "cache": sources[path]}
                 for path in graphlib.TopologicalSorter(graph).static_order()
                 if sources[path] is not None
-            ],
+            ]
+        result = {
+            "availability": status,
+            "closureSize": size,
+            "downloadSize": download_size,
+            "paths": downloads,
             "problems": problems,
         }
         if local is not None:
