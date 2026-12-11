@@ -338,6 +338,65 @@ class Lifecycle(unittest.TestCase):
             self.config["guestCapacityBytes"] += 1
             self.assertTrue(self.host.run("check", "inkscape")["enoughSpace"])
 
+    def test_racing_allocation_rechecks_the_exact_slot_and_its_space(self):
+        first, second = self.config["slots"]
+        self.config["perSlotInventory"] = True
+        dependency = row("lib")["outPath"]
+        for vm, allocation in (
+            (first, 4096),
+            (second, self.config["guestCapacityBytes"]),
+        ):
+            inventory = self.root / "bases" / vm
+            inventory.mkdir(parents=True)
+            (inventory / "sizes.json").write_text(json.dumps({dependency: allocation}))
+        calls = []
+
+        def check(selection, references):
+            slot = references.parent.name
+            self.assertEqual(references, self.root / "bases" / slot / "references.json")
+            calls.append((selection["id"], slot))
+            if len(calls) == 1:
+                self.assertEqual(self.host.run("install", "krita")["vm"], first)
+            return {
+                "availability": "available",
+                "closureSize": 0,
+                "downloadSize": 0,
+                "paths": [],
+                "localPaths": [dependency],
+            }
+
+        with (
+            patch.object(self.host, "install_guest"),
+            patch.object(self.host, "check", app.Host.check.__get__(self.host)),
+            patch.object(app, "CONFIG", self.root),
+            patch.object(app, "checked_closure", check),
+        ):
+            with self.assertRaisesRegex(ValueError, "insufficient space"):
+                self.host.run("install", "inkscape")
+            self.assertEqual(
+                calls, [("inkscape", first), ("krita", first), ("inkscape", second)]
+            )
+            self.assertEqual(set(self.host.records()), {"krita"})
+            self.assertTrue(self.host.run("check", "krita")["enoughSpace"])
+            self.assertEqual(calls[-1], ("krita", first))
+
+    def test_full_host_check_does_not_read_an_unassigned_base(self):
+        self.config["perSlotInventory"] = True
+        self.config["slots"] = self.config["slots"][:1]
+        with patch.object(self.host, "install_guest"):
+            self.host.run("install", "krita")
+        with (
+            patch.object(self.host, "check", app.Host.check.__get__(self.host)),
+            patch.object(
+                app, "checked_closure", side_effect=AssertionError("cache query")
+            ),
+        ):
+            status = self.host.run("check", "inkscape")
+            self.assertFalse(status["slotAvailable"])
+            self.assertIsNone(status["downloadSize"])
+            with self.assertRaisesRegex(ValueError, "no free AppVM slots"):
+                self.host.run("install", "inkscape")
+
     def test_fully_local_install_checks_base_copy_before_writes(self):
         application = row("inkscape")
         output = application["outPath"]

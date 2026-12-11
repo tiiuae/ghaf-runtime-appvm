@@ -162,15 +162,37 @@ class Host:
 
     def check(self, app, records):
         rec = records.get(app["id"])
+        vm = rec["vm"] if rec else self.free_slot(records)
+        if vm is None:
+            return {
+                "availability": "unknown",
+                "closureSize": None,
+                "downloadSize": None,
+                "requiredBytes": None,
+                "freeBytes": None,
+                "enoughSpace": False,
+                "slotAvailable": False,
+            }
         if rec and rec["state"] == "needs repair":
             reply = self.guest_request(app, rec["vm"], "check")["check"]
             result = check_summary(reply)
             capacity = reply["freeBytes"]
         else:
-            result = checked_closure(app, CONFIG / "base-references.json")
+            if self.config.get("perSlotInventory"):
+                inventory = CONFIG / "bases" / vm
+                references, sizes_file = (
+                    inventory / "references.json",
+                    inventory / "sizes.json",
+                )
+            else:
+                references, sizes_file = (
+                    CONFIG / "base-references.json",
+                    CONFIG / "base-sizes.json",
+                )
+            result = checked_closure(app, references)
             result.pop("paths")
             local = result.pop("localPaths")
-            sizes = json.loads((CONFIG / "base-sizes.json").read_text())
+            sizes = json.loads(sizes_file.read_text())
             result["requiredBytes"] = snapshot_requirement(
                 result, (sizes[path] for path in local)
             )
@@ -181,8 +203,7 @@ class Host:
             "freeBytes": free,
             "enoughSpace": result["requiredBytes"] is not None
             and free >= result["requiredBytes"],
-            "slotAvailable": app["id"] in records
-            or self.free_slot(records) is not None,
+            "slotAvailable": True,
         }
 
     def request(self, vm, message):
@@ -419,12 +440,12 @@ class Host:
 
     @staticmethod
     def require_available(check):
+        if not check["slotAvailable"]:
+            raise ValueError("no free AppVM slots")
         if check["availability"] != "available":
             raise ValueError("binary cache: " + check["availability"])
         if not check["enoughSpace"]:
             raise ValueError("insufficient space")
-        if not check["slotAvailable"]:
-            raise ValueError("no free AppVM slots")
 
     def save_record(self, app_id, record):
         with locked(self.root / "lock"):
@@ -450,6 +471,32 @@ class Host:
         rec.pop("phase", None)
         self.save_record(app_id, rec)
 
+    def allocate(self, app_id, expect_output, records):
+        while True:
+            vm = self.free_slot(records)
+            if vm is None:
+                raise ValueError("no free AppVM slots")
+            app = self.lookup(records, app_id, expect_output)
+            check = self.check(app, records)
+            self.require_available(check)
+            with locked(self.root / "lock"):
+                records = self.records()
+                app = self.lookup(records, app_id, app["outPath"])
+                # Another app may have taken the checked slot during preflight.
+                # A different slot can have a different immutable base.
+                if any(rec["vm"] == vm for rec in records.values()):
+                    continue
+                rec = records[app_id] = {
+                    "app": app,
+                    "state": "installing",
+                    "phase": "Starting AppVM",
+                    "vm": vm,
+                    "generation": uuid.uuid4().hex,
+                    "downloadSize": check.get("downloadSize"),
+                }
+                write_json(self.state, records)
+                return rec
+
     def run_slot(self, action, app_id, assignment, expect_output):
         with locked(self.app_lock(app_id)):
             records = self.records()
@@ -463,24 +510,8 @@ class Host:
                     return {"id": app_id, "state": "available", "vm": None}
                 raise ValueError("slot assignment changed; retry the operation")
             if not rec and action == "install":
-                app = self.lookup(records, app_id, expect_output)
-                check = self.check(app, records)
-                self.require_available(check)
-                with locked(self.root / "lock"):
-                    records = self.records()
-                    app = self.lookup(records, app_id, app["outPath"])
-                    vm = self.free_slot(records)
-                    if vm is None:
-                        raise ValueError("no free AppVM slots")
-                    rec = records[app_id] = {
-                        "app": app,
-                        "state": "installing",
-                        "phase": "Starting AppVM",
-                        "vm": vm,
-                        "generation": uuid.uuid4().hex,
-                        "downloadSize": check.get("downloadSize"),
-                    }
-                    write_json(self.state, records)
+                rec = self.allocate(app_id, expect_output, records)
+                records[app_id] = rec
             if not rec:
                 if action == "delete":
                     return {"id": app_id, "state": "available", "vm": None}
