@@ -17,6 +17,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from metadata import clean_metadata, package_metadata
+
 CONFIG = Path("/etc/ghaf/runtime-appvm")
 ROOT = Path("/persist/runtime-appvm")
 ONLINE = Path("/persist/ghaf-runtime-catalog/catalog.json")
@@ -29,6 +31,7 @@ STORE_PATH = re.compile(
     r"/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[a-zA-Z0-9+._?=-]{1,211}"
 )
 APP_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}")
+MAX_RESPONSE_BYTES = 8192
 
 
 def verify_app(app, system):
@@ -71,8 +74,8 @@ def read_response(path):
         if not stat.S_ISREG(info.st_mode):
             raise OSError("invalid guest response file")
         with open(f"/proc/self/fd/{fd}", "rb") as stream:
-            data = stream.read(8193)
-        if len(data) > 8192:
+            data = stream.read(MAX_RESPONSE_BYTES + 1)
+        if len(data) > MAX_RESPONSE_BYTES:
             raise ValueError("oversized guest response")
         return json.loads(data)
     finally:
@@ -84,10 +87,14 @@ def run(*args, **kwargs):
 
 
 @contextmanager
-def locked(path):
+def locked(path, *, wait=True):
     with path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
 
 
 def checked_closure(app, local, *, input_json=None):
@@ -109,6 +116,10 @@ def check_summary(result):
         key: result[key]
         for key in ("availability", "closureSize", "downloadSize", "requiredBytes")
     }
+
+
+class InstallCancelled(ValueError):
+    pass
 
 
 class Host:
@@ -154,15 +165,37 @@ class Host:
 
     def check(self, app, records):
         rec = records.get(app["id"])
-        if rec and rec["state"] in ("installing", "needs repair"):
+        vm = rec["vm"] if rec else self.free_slot(records)
+        if vm is None:
+            return {
+                "availability": "unknown",
+                "closureSize": None,
+                "downloadSize": None,
+                "requiredBytes": None,
+                "freeBytes": None,
+                "enoughSpace": False,
+                "slotAvailable": False,
+            }
+        if rec and rec["state"] == "needs repair":
             reply = self.guest_request(app, rec["vm"], "check")["check"]
             result = check_summary(reply)
             capacity = reply["freeBytes"]
         else:
-            result = checked_closure(app, CONFIG / "base-references.json")
+            if self.config.get("perSlotInventory"):
+                inventory = CONFIG / "bases" / vm
+                references, sizes_file = (
+                    inventory / "references.json",
+                    inventory / "sizes.json",
+                )
+            else:
+                references, sizes_file = (
+                    CONFIG / "base-references.json",
+                    CONFIG / "base-sizes.json",
+                )
+            result = checked_closure(app, references)
             result.pop("paths")
             local = result.pop("localPaths")
-            sizes = json.loads((CONFIG / "base-sizes.json").read_text())
+            sizes = json.loads(sizes_file.read_text())
             result["requiredBytes"] = snapshot_requirement(
                 result, (sizes[path] for path in local)
             )
@@ -173,30 +206,63 @@ class Host:
             "freeBytes": free,
             "enoughSpace": result["requiredBytes"] is not None
             and free >= result["requiredBytes"],
-            "slotAvailable": app["id"] in records
-            or self.free_slot(records) is not None,
+            "slotAvailable": True,
         }
 
     def request(self, vm, message):
         write_json(self.root / "requests" / vm / "request.json", message, 0o644)
 
+    def current_request(self, vm):
+        try:
+            return json.loads(
+                (self.root / "requests" / vm / "request.json").read_text()
+            )
+        except FileNotFoundError:
+            return {}
+
+    def guest_status(self, vm, filename, token):
+        if not token:
+            return {}
+        try:
+            reply = read_response(self.root / "responses" / vm / filename)
+        except FileNotFoundError:
+            return {}
+        if isinstance(reply, dict) and reply.get("token") == token:
+            return reply
+        return {}
+
     def guest_request(self, app, vm, action):
         pending = self.root / "requests" / vm / "pending"
         pending.parent.mkdir(parents=True, exist_ok=True)
+        previous = self.current_request(vm)
+        token = previous.get("token")
+        same = previous.get("action") == action and previous.get("app") == app
+        reply = self.guest_status(vm, "result.json", token) if same else {}
+        if (
+            action == "install"
+            and reply.get("closurePreserved") is True
+            and reply.get("ok") is True
+        ):
+            return reply
+        # Reattach after a host timeout/restart. Only a terminal guest outcome
+        # permits replacing an install token while its worker may still be active.
+        resume = same and token and not reply
         if not pending.exists():
-            # A running legacy or ready guest has no pending-request worker.
             run("ghaf-runtime-slot", "stop", vm, stdout=sys.stderr)
-            pending.touch()
-        token = uuid.uuid4().hex
-        self.request(vm, {"action": action, "token": token, "app": app})
+        if not resume:
+            token = uuid.uuid4().hex
+            message = {"action": action, "token": token, "app": app}
+            if action == "install":
+                message["hostFreeBytes"] = shutil.disk_usage(self.root).free
+            self.request(vm, message)
+        pending.touch()
         run("ghaf-runtime-slot", "start", vm, stdout=sys.stderr)
         end = time.monotonic() + 1800
         while time.monotonic() < end:
-            try:
-                reply = read_response(self.root / "responses" / vm / "result.json")
-            except FileNotFoundError:
-                reply = {}
-            if reply.get("token") == token:
+            if action == "install" and self.records()[app["id"]]["state"] == "deleting":
+                raise InstallCancelled("installation cancelled")
+            reply = self.guest_status(vm, "result.json", token)
+            if reply:
                 if reply.get("ok") is not True:
                     raise ValueError(
                         str(reply.get("error", "guest installation failed"))[:2048]
@@ -205,12 +271,16 @@ class Host:
             time.sleep(1)
         raise ValueError("guest request timed out; retry to resume")
 
+    def mark_ready(self, app, vm, token):
+        self.request(vm, {"action": "ready", "app": app, "token": token})
+        (self.root / "requests" / vm / "pending").unlink(missing_ok=True)
+
     def install_guest(self, app, vm):
         reply = self.guest_request(app, vm, "install")
         if reply.get("closurePreserved") is not True:
             raise ValueError("restart the slot with the updated guest installer")
-        (self.root / "requests" / vm / "pending").unlink()
-        self.request(vm, {"action": "ready", "app": app})
+        self.mark_ready(app, vm, reply["token"])
+        return clean_metadata(reply.get("desktop"))
 
     def launch_app(self, vm):
         run("ghaf-runtime-slot", "start", vm, stdout=sys.stderr)
@@ -240,89 +310,225 @@ class Host:
         self.request(vm, {"action": "delete"})
         run("ghaf-runtime-slot", "destroy", vm, stdout=sys.stderr)
 
+    def app_lock(self, app_id):
+        return self.root / f"app-{app_id}.lock"
+
+    def install_status(self, app_id):
+        # The owner holds the app lock from allocation through the final state
+        # write. A free lock distinguishes a disconnected caller from a live one.
+        with locked(self.app_lock(app_id), wait=False) as owner_absent:
+            rec = self.records().get(app_id)
+            if not rec or rec["state"] not in ("installing", "failed"):
+                return rec
+            vm = rec["vm"]
+            request = self.current_request(vm)
+            token = request.get("token")
+            same = request.get("app") == rec["app"] and request.get("action") in (
+                "install",
+                "ready",
+            )
+            try:
+                progress = self.guest_status(vm, "progress.json", token) if same else {}
+            except (OSError, ValueError):
+                progress = {}
+            if rec["state"] == "installing" and progress.get("phase") in INSTALL_PHASES:
+                rec["phase"] = progress["phase"]
+            size = progress.get("downloadSize")
+            if type(size) is int and size >= 0:
+                rec["downloadSize"] = size
+            try:
+                if owner_absent:
+                    reply = self.guest_status(vm, "result.json", token) if same else {}
+                    if (
+                        reply.get("ok") is True
+                        and reply.get("closurePreserved") is True
+                    ):
+                        self.mark_ready(rec["app"], vm, token)
+                        rec["desktop"] = clean_metadata(reply.get("desktop"))
+                        self.installed(app_id, rec)
+                    elif rec["state"] == "installing":
+                        self.failed(
+                            app_id,
+                            rec,
+                            reply.get("error")
+                            or "installation interrupted; retry to resume",
+                        )
+            except InstallCancelled:
+                return self.records().get(app_id)
+            except (OSError, ValueError) as error:
+                if owner_absent and rec["state"] == "installing":
+                    self.failed(app_id, rec, error)
+            return rec
+
     def run(self, action, app_id=None, expect_output=None):
         self.root.mkdir(parents=True, exist_ok=True)
+        records = self.records()
         if action == "list":
+            catalog = self.catalog_apps()
             apps = {
-                name: {**app, "vm": None, "state": "available"}
-                for name, app in self.catalog_apps().items()
+                name: {**app, "vm": None, "state": "available", "downloadSize": None}
+                for name, app in catalog.items()
             }
-            for name, rec in self.records().items():
-                apps[name] = {**rec["app"], "vm": rec["vm"], "state": rec["state"]}
+            for name, rec in records.items():
+                if rec["state"] in ("installing", "failed"):
+                    rec = self.install_status(name)
+                if rec:
+                    fields = {
+                        k: rec[k]
+                        for k in (
+                            "vm",
+                            "state",
+                            "phase",
+                            "error",
+                            "downloadSize",
+                            "desktop",
+                        )
+                        if k in rec
+                    }
+                    update = (
+                        rec["state"] == "installed"
+                        and name in catalog
+                        and catalog[name]["outPath"] != rec["app"]["outPath"]
+                    )
+                    row = {
+                        **rec["app"],
+                        "downloadSize": None,
+                        **fields,
+                        "updateAvailable": update,
+                    }
+                    if update:
+                        row["availableVersion"] = catalog[name].get("version")
+                    apps[name] = row
             return {
                 "schemaVersion": 1,
                 "baseRevision": self.base_revision,
+                "slotCount": len(self.config["slots"]),
                 "apps": list(apps.values()),
             }
-        records = self.records()
         if action == "recover":
             for name, rec in records.items():
                 if rec["state"] == "deleting":
                     self.run_slot("recover", name, rec, None)
+                elif rec["state"] in ("installing", "failed"):
+                    self.install_status(name)
             return {"recovered": True}
         if action not in ("check", "install", "launch", "delete"):
             raise ValueError("unknown operation")
-        fresh = False
         rec = records.get(app_id)
-        if rec is None and action in ("install", "check"):
-            app = self.lookup(records, app_id, expect_output)
-            check = self.check(app, records)
-            if action == "check":
-                return check
-            self.require_available(check)
+        if action == "delete" and rec and rec["state"] == "installing":
+            # Signal the installer before waiting on its lock. Recover can finish
+            # this deletion even if either caller disconnects during cancellation.
             with locked(self.root / "lock"):
-                records = self.records()
-                rec = records.get(app_id)
-                app = self.lookup(records, app_id, app["outPath"])
-                if rec is None:
-                    vm = self.free_slot(records)
-                    if vm is None:
-                        raise ValueError("no free AppVM slots")
-                    rec = records[app_id] = {
-                        "app": app,
-                        "state": "installing",
-                        "vm": vm,
-                        "generation": uuid.uuid4().hex,
-                    }
-                    write_json(self.state, records)
-                    fresh = True
+                latest = self.records()
+                current = latest.get(app_id)
+                if (
+                    current
+                    and current["vm"] == rec["vm"]
+                    and current.get("generation") == rec.get("generation")
+                    and current["state"] == "installing"
+                ):
+                    current["state"] = "deleting"
+                    current.pop("phase", None)
+                    write_json(self.state, latest)
+        if action == "check" and rec:
+            self.allow_check(rec)
         if not rec:
             if action == "delete":
                 return {"id": app_id, "state": "available", "vm": None}
-            raise ValueError("application must be installed before launch")
-        return self.run_slot(action, app_id, rec, expect_output, fresh)
+            if action == "launch":
+                raise ValueError("application must be installed before launch")
+            app = self.lookup(records, app_id, expect_output)
+            if action == "check":
+                return self.check(app, records)
+            expect_output = app["outPath"]
+        return self.run_slot(action, app_id, rec, expect_output)
+
+    @staticmethod
+    def allow_check(rec):
+        if rec["state"] in ("installing", "failed"):
+            raise ValueError(
+                "installation owns this slot; retry Install or delete the application"
+            )
 
     @staticmethod
     def require_available(check):
+        if not check["slotAvailable"]:
+            raise ValueError("no free AppVM slots")
         if check["availability"] != "available":
             raise ValueError("binary cache: " + check["availability"])
         if not check["enoughSpace"]:
             raise ValueError("insufficient space")
-        if not check["slotAvailable"]:
-            raise ValueError("no free AppVM slots")
 
     def save_record(self, app_id, record):
         with locked(self.root / "lock"):
             records = self.records()
             if record is None:
                 del records[app_id]
+            elif (
+                records[app_id]["state"] == "deleting" and record["state"] != "deleting"
+            ):
+                raise InstallCancelled("installation cancelled")
             else:
                 records[app_id] = record
             write_json(self.state, records)
 
-    def run_slot(self, action, app_id, assignment, expect_output, fresh=False):
-        vm = assignment["vm"]
-        with locked(self.root / f"{vm}.lock"):
+    def installed(self, app_id, rec):
+        rec.update(state="installed", closurePreserved=True)
+        rec.pop("phase", None)
+        rec.pop("error", None)
+        self.save_record(app_id, rec)
+
+    def failed(self, app_id, rec, error):
+        rec.update(state="failed", error=str(error)[:2048])
+        rec.pop("phase", None)
+        self.save_record(app_id, rec)
+
+    def allocate(self, app_id, expect_output, records):
+        while True:
+            vm = self.free_slot(records)
+            if vm is None:
+                raise ValueError("no free AppVM slots")
+            app = self.lookup(records, app_id, expect_output)
+            check = self.check(app, records)
+            self.require_available(check)
+            with locked(self.root / "lock"):
+                records = self.records()
+                app = self.lookup(records, app_id, app["outPath"])
+                # Another app may have taken the checked slot during preflight.
+                # A different slot can have a different immutable base.
+                if any(rec["vm"] == vm for rec in records.values()):
+                    continue
+                rec = records[app_id] = {
+                    "app": app,
+                    "state": "installing",
+                    "phase": "Starting AppVM",
+                    "vm": vm,
+                    "generation": uuid.uuid4().hex,
+                    "downloadSize": check.get("downloadSize"),
+                }
+                write_json(self.state, records)
+                return rec
+
+    def run_slot(self, action, app_id, assignment, expect_output):
+        with locked(self.app_lock(app_id)):
             records = self.records()
             rec = records.get(app_id)
-            if (
+            if assignment and (
                 not rec
-                or rec["vm"] != vm
+                or rec["vm"] != assignment["vm"]
                 or rec.get("generation") != assignment.get("generation")
             ):
                 if action == "recover" or (action == "delete" and not rec):
                     return {"id": app_id, "state": "available", "vm": None}
                 raise ValueError("slot assignment changed; retry the operation")
+            if not rec and action == "install":
+                rec = self.allocate(app_id, expect_output, records)
+                records[app_id] = rec
+            if not rec:
+                if action == "delete":
+                    return {"id": app_id, "state": "available", "vm": None}
+                raise ValueError("application must be installed before launch")
+            vm = rec["vm"]
             if action in ("recover", "delete"):
                 if action == "recover" and rec["state"] != "deleting":
                     return
@@ -335,16 +541,31 @@ class Host:
                 raise ValueError("application is being deleted and is not installed")
             app = self.lookup(records, app_id, expect_output)
             if action == "check":
+                self.allow_check(rec)
+                if self.current_request(vm).get("action") == "install":
+                    raise ValueError("installation owns this slot")
                 return self.check(app, records)
-            if rec["state"] == "installing":
-                if action != "install":
-                    raise ValueError("application must be installed before launch")
-                if not fresh:
-                    self.require_available(self.check(app, records))
+            if rec["state"] in ("installing", "failed") and action != "install":
+                raise ValueError("application must be installed before launch")
             if rec["state"] != "installed":
-                self.install_guest(app, vm)
-                rec.update(state="installed", closurePreserved=True)
-                self.save_record(app_id, rec)
+                if rec["state"] != "installing":
+                    rec.update(state="installing", phase="Starting AppVM")
+                    rec.pop("error", None)
+                    self.save_record(app_id, rec)
+                try:
+                    rec["desktop"] = self.install_guest(app, vm)
+                except InstallCancelled:
+                    raise
+                except (
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    subprocess.SubprocessError,
+                ) as error:
+                    self.failed(app_id, rec, error)
+                    raise
+                self.installed(app_id, rec)
             if action == "launch":
                 self.launch_app(vm)
             return {"id": app_id, "state": rec["state"], "vm": vm}
@@ -485,12 +706,25 @@ def guest_requirement(app, result, paths):
     return result
 
 
-def install_output(app):
+INSTALL_PHASES = (
+    "Checking dependencies",
+    "Downloading dependencies",
+    "Verifying dependencies",
+    "Saving base dependencies",
+    "Activating application",
+)
+
+
+def install_output(app, progress=lambda *_: None, host_free=None):
+    progress("Checking dependencies")
     result = guest_closure(app)
     if result["availability"] != "available":
         raise ValueError("binary cache: " + result["availability"])
+    if host_free is not None and result["requiredBytes"] > host_free:
+        raise ValueError("insufficient free space on the host")
     if result["requiredBytes"] > shutil.disk_usage(PRIVATE_STORE).free:
         raise ValueError("insufficient free space in guest Nix store")
+    progress("Downloading dependencies", result["downloadSize"])
     for cache, paths in itertools.groupby(
         result["paths"], key=lambda item: item["cache"]
     ):
@@ -503,6 +737,7 @@ def install_output(app):
             "--stdin",
             input="\n".join(item["path"] for item in paths),
         )
+    progress("Verifying dependencies")
     closure = registered_closure(app["outPath"])
     # Older guests kept the Nix database across upgrades even when base files disappeared.
     missing = [path for path in closure if not os.path.lexists(path)]
@@ -510,7 +745,9 @@ def install_output(app):
         run(*NIX, "store", "repair", *missing)
         if any(not os.path.lexists(path) for path in missing):
             raise ValueError("installed dependency is missing after repair")
+    progress("Saving base dependencies")
     preserve_base_paths(app["outPath"], closure)
+    progress("Activating application")
     entry = Path(app["entryPoint"])
     if not entry.is_file() or not os.access(entry, os.X_OK):
         raise ValueError("application entry point is missing or not executable")
@@ -542,10 +779,22 @@ def guest():
             result["check"] = check_summary(guest_closure(app))
             result["check"]["freeBytes"] = shutil.disk_usage(PRIVATE_STORE).free
         else:
-            install_output(app)
+            progress = {"token": token}
+
+            def update(phase, size=None):
+                progress["phase"] = phase
+                if size is not None:
+                    progress["downloadSize"] = size
+                write_json(RESPONSE.with_name("progress.json"), progress, 0o644)
+
+            install_output(app, update, request.get("hostFreeBytes"))
             result["closurePreserved"] = True
+            result["desktop"] = package_metadata(app)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         result = {"token": token, "ok": False, "error": str(error)[:2048]}
+        # JSON may expand a Unicode character to a surrogate pair.
+        while result["error"] and len(json.dumps(result)) > MAX_RESPONSE_BYTES:
+            result["error"] = result["error"][: len(result["error"]) // 2]
     write_json(RESPONSE, result, 0o644)
 
 

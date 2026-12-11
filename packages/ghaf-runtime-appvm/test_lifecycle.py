@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 TII (SSRC) and the Ghaf contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import json
 import subprocess
 import tempfile
@@ -61,7 +62,7 @@ class Lifecycle(unittest.TestCase):
         new = row("updated-inkscape")
         new["id"] = selected["id"]
         online.write_text(json.dumps({"schemaVersion": 1, "apps": [new]}))
-        with patch.object(self.host, "install_guest") as guest:
+        with patch.object(self.host, "install_guest", return_value={}) as guest:
             for verb in ("check", "install"):
                 with self.assertRaisesRegex(ValueError, "refresh"):
                     self.host.run(verb, selected["id"], old)
@@ -74,6 +75,26 @@ class Lifecycle(unittest.TestCase):
                 self.host.run("install", selected["id"], old)
             guest.assert_called_once_with(new, "rtapp-1-vm")
 
+    def test_list_compares_installed_output_with_current_catalog(self):
+        new = {
+            **row("inkscape"),
+            "version": "2",
+            "outPath": row("inkscape2")["outPath"],
+        }
+        with patch.object(self.host, "install_guest", return_value={}):
+            self.host.run("install", "inkscape")
+        self.catalog.write_text(json.dumps({"schemaVersion": 1, "apps": [new]}))
+        status = self.host.run("list")
+        self.assertEqual(status["slotCount"], 2)
+        (old,) = status["apps"]
+        self.assertTrue(old["updateAvailable"])
+        self.assertEqual(old["availableVersion"], "2")
+        self.assertEqual(old["outPath"], row("inkscape")["outPath"])
+        self.catalog.unlink()
+        (old,) = self.host.run("list")["apps"]
+        self.assertFalse(old["updateAvailable"])
+        self.assertNotIn("availableVersion", old)
+
     def test_interrupted_install_keeps_identity_and_is_not_launchable(self):
         with (
             patch.object(
@@ -85,16 +106,17 @@ class Lifecycle(unittest.TestCase):
         ):
             self.host.run("install", "inkscape")
         before = self.host.run("list")["apps"][0]
-        self.assertEqual(before["state"], "installing")
+        self.assertEqual(before["state"], "failed")
+        self.assertEqual(before["error"], "dependency disappeared")
         with self.assertRaisesRegex(ValueError, "installed"):
             self.host.run("launch", "inkscape")
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             after = self.host.run("install", "inkscape")
         self.assertEqual(after["state"], "installed")
         self.assertEqual(before["vm"], after["vm"])
 
     def test_cold_launch_waits_for_guest_then_dispatches_once(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             vm = self.host.run("install", "inkscape")["vm"]
         probe = ("givc-cli", "get-status", vm, f"givc-{vm}.service")
         calls = []
@@ -117,7 +139,7 @@ class Lifecycle(unittest.TestCase):
         )
 
     def test_ambiguous_launch_failure_is_not_replayed(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             vm = self.host.run("install", "inkscape")["vm"]
         dispatch = ("givc-cli", "start", "app", "--vm", vm, "runtime-app")
         with (
@@ -134,7 +156,7 @@ class Lifecycle(unittest.TestCase):
         )
 
     def test_guest_readiness_timeout_never_dispatches_application(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             self.host.run("install", "inkscape")
 
         def run(*cmd, **kwargs):
@@ -153,7 +175,7 @@ class Lifecycle(unittest.TestCase):
             self.host.run("launch", "inkscape")
 
     def test_deletion_recovery_preserves_other_instance_and_offline_listing(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             first = self.host.run("install", "inkscape")
             second = self.host.run("install", "krita")
         self.assertNotEqual(first["vm"], second["vm"])
@@ -189,7 +211,7 @@ class Lifecycle(unittest.TestCase):
             patch.object(
                 self.host,
                 "install_guest",
-                side_effect=[ValueError("missing dependency"), None],
+                side_effect=[ValueError("missing dependency"), {}],
             ) as repair,
             patch.object(self.host, "launch_app") as launch,
         ):
@@ -219,18 +241,28 @@ class Lifecycle(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "updated guest"),
         ):
             self.host.run("install", "inkscape")
-        self.assertEqual(self.host.records()["inkscape"]["state"], "installing")
+        self.assertEqual(self.host.records()["inkscape"]["state"], "failed")
 
-    def test_unrelated_launch_completes_during_install_and_same_slot_delete_waits(self):
-        with patch.object(self.host, "install_guest"):
+    def test_unrelated_launch_completes_while_deletion_cancels_an_install(self):
+        with patch.object(self.host, "install_guest", return_value={}):
             self.host.run("install", "krita")
         copying, resume = threading.Event(), threading.Event()
 
         def slow_guest(*args):
             copying.set()
             self.assertTrue(resume.wait(10))
+            return {}
+
+        deleting = threading.Event()
+        enter = self.host.run_slot
+
+        def run_slot(action, *args):
+            if action == "delete":
+                deleting.set()
+            return enter(action, *args)
 
         with (
+            patch.object(self.host, "run_slot", run_slot),
             ThreadPoolExecutor(max_workers=3) as pool,
             patch.object(self.host, "install_guest", slow_guest),
             patch.object(self.host, "launch_app"),
@@ -240,12 +272,15 @@ class Lifecycle(unittest.TestCase):
             try:
                 self.assertTrue(copying.wait(2))
                 delete = pool.submit(self.host.run, "delete", "inkscape")
+                self.assertTrue(deleting.wait(2))
                 launch = pool.submit(self.host.run, "launch", "krita")
                 self.assertEqual(launch.result(timeout=2)["state"], "installed")
                 destroy.assert_not_called()
+                self.assertEqual(self.host.records()["inkscape"]["state"], "deleting")
             finally:
                 resume.set()
-            self.assertEqual(install.result()["state"], "installed")
+            with self.assertRaisesRegex(ValueError, "cancelled"):
+                install.result()
             self.assertEqual(delete.result()["state"], "available")
         self.assertEqual(set(self.host.records()), {"krita"})
 
@@ -253,11 +288,14 @@ class Lifecycle(unittest.TestCase):
         self,
     ):
         copying = threading.Barrier(2)
+
+        def finish_together(*args):
+            copying.wait(timeout=3)
+            return {}
+
         with (
             ThreadPoolExecutor(max_workers=2) as pool,
-            patch.object(
-                self.host, "install_guest", lambda *_: copying.wait(timeout=3)
-            ),
+            patch.object(self.host, "install_guest", finish_together),
         ):
             results = list(
                 pool.map(
@@ -305,6 +343,65 @@ class Lifecycle(unittest.TestCase):
             self.config["guestCapacityBytes"] += 1
             self.assertTrue(self.host.run("check", "inkscape")["enoughSpace"])
 
+    def test_racing_allocation_rechecks_the_exact_slot_and_its_space(self):
+        first, second = self.config["slots"]
+        self.config["perSlotInventory"] = True
+        dependency = row("lib")["outPath"]
+        for vm, allocation in (
+            (first, 4096),
+            (second, self.config["guestCapacityBytes"]),
+        ):
+            inventory = self.root / "bases" / vm
+            inventory.mkdir(parents=True)
+            (inventory / "sizes.json").write_text(json.dumps({dependency: allocation}))
+        calls = []
+
+        def check(selection, references):
+            slot = references.parent.name
+            self.assertEqual(references, self.root / "bases" / slot / "references.json")
+            calls.append((selection["id"], slot))
+            if len(calls) == 1:
+                self.assertEqual(self.host.run("install", "krita")["vm"], first)
+            return {
+                "availability": "available",
+                "closureSize": 0,
+                "downloadSize": 0,
+                "paths": [],
+                "localPaths": [dependency],
+            }
+
+        with (
+            patch.object(self.host, "install_guest", return_value={}),
+            patch.object(self.host, "check", app.Host.check.__get__(self.host)),
+            patch.object(app, "CONFIG", self.root),
+            patch.object(app, "checked_closure", check),
+        ):
+            with self.assertRaisesRegex(ValueError, "insufficient space"):
+                self.host.run("install", "inkscape")
+            self.assertEqual(
+                calls, [("inkscape", first), ("krita", first), ("inkscape", second)]
+            )
+            self.assertEqual(set(self.host.records()), {"krita"})
+            self.assertTrue(self.host.run("check", "krita")["enoughSpace"])
+            self.assertEqual(calls[-1], ("krita", first))
+
+    def test_full_host_check_does_not_read_an_unassigned_base(self):
+        self.config["perSlotInventory"] = True
+        self.config["slots"] = self.config["slots"][:1]
+        with patch.object(self.host, "install_guest", return_value={}):
+            self.host.run("install", "krita")
+        with (
+            patch.object(self.host, "check", app.Host.check.__get__(self.host)),
+            patch.object(
+                app, "checked_closure", side_effect=AssertionError("cache query")
+            ),
+        ):
+            status = self.host.run("check", "inkscape")
+            self.assertFalse(status["slotAvailable"])
+            self.assertIsNone(status["downloadSize"])
+            with self.assertRaisesRegex(ValueError, "no free AppVM slots"):
+                self.host.run("install", "inkscape")
+
     def test_fully_local_install_checks_base_copy_before_writes(self):
         application = row("inkscape")
         output = application["outPath"]
@@ -338,50 +435,211 @@ class Lifecycle(unittest.TestCase):
                 if "--all" in cmd
                 else output + "\n",
             )
+            with self.assertRaisesRegex(ValueError, "on the host"):
+                app.install_output(application, host_free=1)
             with self.assertRaisesRegex(ValueError, "insufficient free space"):
                 app.install_output(application)
             self.assertFalse((private / "app-base.new").exists())
             self.assertFalse((private / "app-base").exists())
 
-    def test_retry_uses_the_running_guests_remaining_closure_and_free_space(self):
+    def test_orphaned_legacy_install_and_second_check(self):
         vm = self.config["slots"][0]
         record = {"app": row("inkscape"), "state": "installing", "vm": vm}
         app.write_json(self.host.state, {"inkscape": record})
-        request = self.root / "requests" / vm / "request.json"
+        request = {"action": "install", "token": "original", "app": record["app"]}
+        self.host.request(vm, request)
+        pending = self.root / "requests" / vm / "pending"
+        pending.touch()
+        with self.assertRaisesRegex(ValueError, "owns this slot"):
+            self.host.run("check", "inkscape")
+        self.assertEqual(self.host.current_request(vm), request)
+        self.assertEqual(self.host.run("list")["apps"][0]["state"], "failed")
+        self.assertTrue(pending.exists())
         response = self.root / "responses" / vm / "result.json"
-        request.parent.mkdir(parents=True)
-        (request.parent / "pending").touch()
-        actions = []
 
-        def slot(*args, **kwargs):
-            self.assertEqual(args, ("ghaf-runtime-slot", "start", vm))
-            message = json.loads(request.read_text())
-            actions.append(message["action"])
-            result = {"token": message["token"], "ok": True, "closurePreserved": True}
-            if message["action"] == "check":
-                result["check"] = {
-                    "availability": "available",
-                    "downloadSize": 6,
-                    "closureSize": 10,
-                    "freeBytes": 12,
-                    "requiredBytes": 12,
-                }
-            app.write_json(response, result)
+        def resume(*cmd, **kwargs):
+            self.assertEqual(cmd, ("ghaf-runtime-slot", "start", vm))
+            self.assertEqual(self.host.current_request(vm), request)
+            app.write_json(
+                response, {"token": "original", "ok": True, "closurePreserved": True}
+            )
 
-        with (
-            patch.object(self.host, "check", app.Host.check.__get__(self.host)),
-            patch.object(
-                app, "checked_closure", side_effect=AssertionError("host base")
-            ),
-            patch.object(app, "run", slot),
-        ):
-            status = self.host.run("check", "inkscape")
-            self.assertEqual((status["closureSize"], status["freeBytes"]), (10, 12))
-            self.assertTrue(status["enoughSpace"])
+        with patch.object(app, "run", resume):
             self.assertEqual(self.host.run("install", "inkscape")["state"], "installed")
-        self.assertEqual(actions, ["check", "check", "install"])
-        self.assertEqual(json.loads(request.read_text())["action"], "ready")
-        self.assertFalse((request.parent / "pending").exists())
+        self.assertEqual(self.host.current_request(vm)["action"], "ready")
+        self.assertFalse(pending.exists())
+
+    def test_install_failure_releases_caller_but_preserves_request_for_retry(self):
+        vm = self.config["slots"][0]
+        response = self.root / "responses" / vm / "result.json"
+        tokens = []
+
+        def slot(_command, action, _vm, **kwargs):
+            if action != "start":
+                return
+            request = self.host.current_request(vm)
+            self.assertEqual(request["action"], "install")
+            tokens.append(request["token"])
+            app.write_json(
+                response,
+                {
+                    "token": tokens[-1],
+                    "ok": len(tokens) == 2,
+                    "closurePreserved": len(tokens) == 2,
+                    "error": "cache offline",
+                },
+            )
+
+        with patch.object(app, "run", slot):
+            with self.assertRaisesRegex(ValueError, "cache offline"):
+                self.host.run("install", "inkscape")
+            status = self.host.run("list")["apps"][0]
+            self.assertEqual(
+                (status["state"], status["error"]), ("failed", "cache offline")
+            )
+            with self.assertRaisesRegex(ValueError, "owns this slot"):
+                self.host.run("check", "inkscape")
+            self.assertEqual(self.host.current_request(vm)["token"], tokens[0])
+            self.assertEqual(self.host.run("install", "inkscape")["vm"], vm)
+        self.assertEqual(len(set(tokens)), 2)
+
+    def test_timeout_and_late_install_reply(self):
+        vm = self.config["slots"][0]
+        response = self.root / "responses" / vm / "result.json"
+        with (
+            patch.object(app, "run"),
+            patch.object(app.time, "monotonic", side_effect=[0, 1801]),
+            self.assertRaisesRegex(ValueError, "timed out"),
+        ):
+            self.host.run("install", "inkscape")
+        token = self.host.current_request(vm)["token"]
+        for stale in ("older-token", None):
+            app.write_json(
+                response, {"token": stale, "ok": True, "closurePreserved": True}
+            )
+            self.assertEqual(self.host.run("list")["apps"][0]["state"], "failed")
+        app.write_json(
+            response,
+            {
+                "token": token,
+                "ok": True,
+                "closurePreserved": True,
+                "desktop": {
+                    "name": "Inkscape",
+                    "exec": "/bad",
+                    "icon": "../../bad",
+                    "pixels": "x",
+                },
+            },
+        )
+        recovered = self.host.run("list")["apps"][0]
+        self.assertEqual(
+            (recovered["state"], recovered["desktop"]),
+            ("installed", {"name": "Inkscape"}),
+        )
+        self.assertEqual(self.host.current_request(vm)["action"], "ready")
+        self.assertFalse((self.root / "requests" / vm / "pending").exists())
+
+    def test_guest_install_metadata_and_error_fit_the_response_limit(self):
+        request = self.root / "request.json"
+        response = self.root / "result.json"
+        metadata = app.clean_metadata(
+            {
+                "name": "🖋" * 64,
+                "icon": "a" * 128,
+                "categories": "a" * 127 + ";" + "b" * 128,
+                "pixels": base64.b64encode(bytes(32 * 32 * 4)).decode(),
+            }
+        )
+        with (
+            patch.object(app, "REQUEST", request),
+            patch.object(app, "RESPONSE", response),
+            patch.object(
+                app, "install_output", side_effect=[None, ValueError("🖋" * 2048)]
+            ),
+            patch.object(app, "package_metadata", return_value=metadata),
+        ):
+            for attempt in range(2):
+                app.write_json(
+                    request,
+                    {
+                        "action": "install",
+                        "token": str(attempt) * 32,
+                        "app": row("inkscape"),
+                    },
+                )
+                app.guest()
+                reply = app.read_response(response)
+                self.assertEqual(reply["ok"], attempt == 0)
+                if attempt == 0:
+                    self.assertEqual(reply["desktop"], metadata)
+                else:
+                    self.assertTrue(reply["error"])
+        response.write_bytes(b" " * (app.MAX_RESPONSE_BYTES + 1))
+        with self.assertRaisesRegex(ValueError, "oversized"):
+            app.read_response(response)
+
+    def test_cancel_during_guest_wait_stops_worker_and_releases_slot(self):
+        started = threading.Event()
+        vm = self.config["slots"][0]
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            patch.object(
+                app,
+                "run",
+                side_effect=lambda *cmd, **kw: (
+                    started.set() if cmd[1] == "start" else None
+                ),
+            ),
+            patch.object(self.host, "destroy") as destroy,
+        ):
+            install = pool.submit(self.host.run, "install", "inkscape")
+            self.assertTrue(started.wait(2))
+            self.assertEqual(self.host.run("delete", "inkscape")["state"], "available")
+            with self.assertRaisesRegex(ValueError, "cancelled"):
+                install.result(timeout=2)
+            destroy.assert_called_once_with(vm)
+        self.assertEqual(self.host.records(), {})
+
+    def test_check_during_active_install_leaves_token_and_progress_intact(self):
+        vm = self.config["slots"][0]
+        waiting, proceed = threading.Event(), threading.Event()
+
+        def slot(_command, action, _vm, **kwargs):
+            if action != "start":
+                return
+            token = self.host.current_request(vm)["token"]
+            progress = self.root / "responses" / vm / "progress.json"
+            app.write_json(
+                progress,
+                {
+                    "token": token,
+                    "phase": "Downloading dependencies",
+                    "downloadSize": 49,
+                },
+            )
+            waiting.set()
+            self.assertTrue(proceed.wait(5))
+            self.assertEqual(self.host.current_request(vm)["token"], token)
+            app.write_json(
+                progress.with_name("result.json"),
+                {"token": token, "ok": True, "closurePreserved": True},
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(app, "run", slot):
+            result = pool.submit(self.host.run, "install", "inkscape")
+            try:
+                self.assertTrue(waiting.wait(2))
+                status = self.host.run("list")["apps"][0]
+                self.assertEqual(
+                    (status["state"], status["phase"], status["downloadSize"]),
+                    ("installing", "Downloading dependencies", 49),
+                )
+                with self.assertRaisesRegex(ValueError, "owns this slot"):
+                    self.host.run("check", "inkscape")
+            finally:
+                proceed.set()
+            self.assertEqual(result.result()["state"], "installed")
 
     def test_legacy_running_slot_activates_worker_for_repair(self):
         vm = self.config["slots"][0]
@@ -428,14 +686,22 @@ class Lifecycle(unittest.TestCase):
                 token = json.loads((requests / "request.json").read_text())["token"]
                 app.write_json(
                     self.root / "responses" / vm / "result.json",
-                    {"token": token, "ok": True, "closurePreserved": True},
+                    {
+                        "token": token,
+                        "ok": True,
+                        "closurePreserved": True,
+                        "desktop": {"name": "Vector editor", "MimeType": "image/png;"},
+                    },
                 )
 
         with patch.object(app, "run", slot):
             self.assertEqual(self.host.run("install", "inkscape")["state"], "installed")
+        self.assertEqual(
+            self.host.run("list")["apps"][0]["desktop"], {"name": "Vector editor"}
+        )
 
     def test_waiting_delete_cannot_remove_reinstallation_on_the_same_slot(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             self.host.run("install", "inkscape")
         waiting, proceed = threading.Event(), threading.Event()
         enter = self.host.run_slot
@@ -450,7 +716,7 @@ class Lifecycle(unittest.TestCase):
             ThreadPoolExecutor(max_workers=1) as pool,
             patch.object(self.host, "run_slot", delayed),
             patch.object(self.host, "destroy") as destroy,
-            patch.object(self.host, "install_guest"),
+            patch.object(self.host, "install_guest", return_value={}),
         ):
             delete = pool.submit(self.host.run, "delete", "inkscape")
             try:
