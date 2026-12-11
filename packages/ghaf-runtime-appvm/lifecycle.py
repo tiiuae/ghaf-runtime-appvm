@@ -17,6 +17,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from metadata import clean_metadata, package_metadata
+
 CONFIG = Path("/etc/ghaf/runtime-appvm")
 ROOT = Path("/persist/runtime-appvm")
 ONLINE = Path("/persist/ghaf-runtime-catalog/catalog.json")
@@ -29,6 +31,7 @@ STORE_PATH = re.compile(
     r"/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[a-zA-Z0-9+._?=-]{1,211}"
 )
 APP_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}")
+MAX_RESPONSE_BYTES = 8192
 
 
 def verify_app(app, system):
@@ -71,8 +74,8 @@ def read_response(path):
         if not stat.S_ISREG(info.st_mode):
             raise OSError("invalid guest response file")
         with open(f"/proc/self/fd/{fd}", "rb") as stream:
-            data = stream.read(8193)
-        if len(data) > 8192:
+            data = stream.read(MAX_RESPONSE_BYTES + 1)
+        if len(data) > MAX_RESPONSE_BYTES:
             raise ValueError("oversized guest response")
         return json.loads(data)
     finally:
@@ -277,6 +280,7 @@ class Host:
         if reply.get("closurePreserved") is not True:
             raise ValueError("restart the slot with the updated guest installer")
         self.mark_ready(app, vm, reply["token"])
+        return clean_metadata(reply.get("desktop"))
 
     def launch_app(self, vm):
         run("ghaf-runtime-slot", "start", vm, stdout=sys.stderr)
@@ -340,6 +344,7 @@ class Host:
                         and reply.get("closurePreserved") is True
                     ):
                         self.mark_ready(rec["app"], vm, token)
+                        rec["desktop"] = clean_metadata(reply.get("desktop"))
                         self.installed(app_id, rec)
                     elif rec["state"] == "installing":
                         self.failed(
@@ -370,7 +375,14 @@ class Host:
                 if rec:
                     fields = {
                         k: rec[k]
-                        for k in ("vm", "state", "phase", "error", "downloadSize")
+                        for k in (
+                            "vm",
+                            "state",
+                            "phase",
+                            "error",
+                            "downloadSize",
+                            "desktop",
+                        )
                         if k in rec
                     }
                     update = (
@@ -541,7 +553,7 @@ class Host:
                     rec.pop("error", None)
                     self.save_record(app_id, rec)
                 try:
-                    self.install_guest(app, vm)
+                    rec["desktop"] = self.install_guest(app, vm)
                 except InstallCancelled:
                     raise
                 except (
@@ -777,8 +789,12 @@ def guest():
 
             install_output(app, update, request.get("hostFreeBytes"))
             result["closurePreserved"] = True
+            result["desktop"] = package_metadata(app)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         result = {"token": token, "ok": False, "error": str(error)[:2048]}
+        # JSON may expand a Unicode character to a surrogate pair.
+        while result["error"] and len(json.dumps(result)) > MAX_RESPONSE_BYTES:
+            result["error"] = result["error"][: len(result["error"]) // 2]
     write_json(RESPONSE, result, 0o644)
 
 

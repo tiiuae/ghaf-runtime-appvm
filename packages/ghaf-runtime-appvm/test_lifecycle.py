@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 TII (SSRC) and the Ghaf contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import json
 import subprocess
 import tempfile
@@ -61,7 +62,7 @@ class Lifecycle(unittest.TestCase):
         new = row("updated-inkscape")
         new["id"] = selected["id"]
         online.write_text(json.dumps({"schemaVersion": 1, "apps": [new]}))
-        with patch.object(self.host, "install_guest") as guest:
+        with patch.object(self.host, "install_guest", return_value={}) as guest:
             for verb in ("check", "install"):
                 with self.assertRaisesRegex(ValueError, "refresh"):
                     self.host.run(verb, selected["id"], old)
@@ -80,7 +81,7 @@ class Lifecycle(unittest.TestCase):
             "version": "2",
             "outPath": row("inkscape2")["outPath"],
         }
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             self.host.run("install", "inkscape")
         self.catalog.write_text(json.dumps({"schemaVersion": 1, "apps": [new]}))
         status = self.host.run("list")
@@ -109,13 +110,13 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(before["error"], "dependency disappeared")
         with self.assertRaisesRegex(ValueError, "installed"):
             self.host.run("launch", "inkscape")
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             after = self.host.run("install", "inkscape")
         self.assertEqual(after["state"], "installed")
         self.assertEqual(before["vm"], after["vm"])
 
     def test_cold_launch_waits_for_guest_then_dispatches_once(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             vm = self.host.run("install", "inkscape")["vm"]
         probe = ("givc-cli", "get-status", vm, f"givc-{vm}.service")
         calls = []
@@ -138,7 +139,7 @@ class Lifecycle(unittest.TestCase):
         )
 
     def test_ambiguous_launch_failure_is_not_replayed(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             vm = self.host.run("install", "inkscape")["vm"]
         dispatch = ("givc-cli", "start", "app", "--vm", vm, "runtime-app")
         with (
@@ -155,7 +156,7 @@ class Lifecycle(unittest.TestCase):
         )
 
     def test_guest_readiness_timeout_never_dispatches_application(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             self.host.run("install", "inkscape")
 
         def run(*cmd, **kwargs):
@@ -174,7 +175,7 @@ class Lifecycle(unittest.TestCase):
             self.host.run("launch", "inkscape")
 
     def test_deletion_recovery_preserves_other_instance_and_offline_listing(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             first = self.host.run("install", "inkscape")
             second = self.host.run("install", "krita")
         self.assertNotEqual(first["vm"], second["vm"])
@@ -210,7 +211,7 @@ class Lifecycle(unittest.TestCase):
             patch.object(
                 self.host,
                 "install_guest",
-                side_effect=[ValueError("missing dependency"), None],
+                side_effect=[ValueError("missing dependency"), {}],
             ) as repair,
             patch.object(self.host, "launch_app") as launch,
         ):
@@ -243,13 +244,14 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.host.records()["inkscape"]["state"], "failed")
 
     def test_unrelated_launch_completes_while_deletion_cancels_an_install(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             self.host.run("install", "krita")
         copying, resume = threading.Event(), threading.Event()
 
         def slow_guest(*args):
             copying.set()
             self.assertTrue(resume.wait(10))
+            return {}
 
         deleting = threading.Event()
         enter = self.host.run_slot
@@ -286,11 +288,14 @@ class Lifecycle(unittest.TestCase):
         self,
     ):
         copying = threading.Barrier(2)
+
+        def finish_together(*args):
+            copying.wait(timeout=3)
+            return {}
+
         with (
             ThreadPoolExecutor(max_workers=2) as pool,
-            patch.object(
-                self.host, "install_guest", lambda *_: copying.wait(timeout=3)
-            ),
+            patch.object(self.host, "install_guest", finish_together),
         ):
             results = list(
                 pool.map(
@@ -366,7 +371,7 @@ class Lifecycle(unittest.TestCase):
             }
 
         with (
-            patch.object(self.host, "install_guest"),
+            patch.object(self.host, "install_guest", return_value={}),
             patch.object(self.host, "check", app.Host.check.__get__(self.host)),
             patch.object(app, "CONFIG", self.root),
             patch.object(app, "checked_closure", check),
@@ -383,7 +388,7 @@ class Lifecycle(unittest.TestCase):
     def test_full_host_check_does_not_read_an_unassigned_base(self):
         self.config["perSlotInventory"] = True
         self.config["slots"] = self.config["slots"][:1]
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             self.host.run("install", "krita")
         with (
             patch.object(self.host, "check", app.Host.check.__get__(self.host)),
@@ -513,10 +518,66 @@ class Lifecycle(unittest.TestCase):
                 response, {"token": stale, "ok": True, "closurePreserved": True}
             )
             self.assertEqual(self.host.run("list")["apps"][0]["state"], "failed")
-        app.write_json(response, {"token": token, "ok": True, "closurePreserved": True})
-        self.assertEqual(self.host.run("list")["apps"][0]["state"], "installed")
+        app.write_json(
+            response,
+            {
+                "token": token,
+                "ok": True,
+                "closurePreserved": True,
+                "desktop": {
+                    "name": "Inkscape",
+                    "exec": "/bad",
+                    "icon": "../../bad",
+                    "pixels": "x",
+                },
+            },
+        )
+        recovered = self.host.run("list")["apps"][0]
+        self.assertEqual(
+            (recovered["state"], recovered["desktop"]),
+            ("installed", {"name": "Inkscape"}),
+        )
         self.assertEqual(self.host.current_request(vm)["action"], "ready")
         self.assertFalse((self.root / "requests" / vm / "pending").exists())
+
+    def test_guest_install_metadata_and_error_fit_the_response_limit(self):
+        request = self.root / "request.json"
+        response = self.root / "result.json"
+        metadata = app.clean_metadata(
+            {
+                "name": "🖋" * 64,
+                "icon": "a" * 128,
+                "categories": "a" * 127 + ";" + "b" * 128,
+                "pixels": base64.b64encode(bytes(32 * 32 * 4)).decode(),
+            }
+        )
+        with (
+            patch.object(app, "REQUEST", request),
+            patch.object(app, "RESPONSE", response),
+            patch.object(
+                app, "install_output", side_effect=[None, ValueError("🖋" * 2048)]
+            ),
+            patch.object(app, "package_metadata", return_value=metadata),
+        ):
+            for attempt in range(2):
+                app.write_json(
+                    request,
+                    {
+                        "action": "install",
+                        "token": str(attempt) * 32,
+                        "app": row("inkscape"),
+                    },
+                )
+                app.guest()
+                reply = app.read_response(response)
+                self.assertEqual(reply["ok"], attempt == 0)
+                if attempt == 0:
+                    self.assertEqual(reply["desktop"], metadata)
+                else:
+                    self.assertTrue(reply["error"])
+        response.write_bytes(b" " * (app.MAX_RESPONSE_BYTES + 1))
+        with self.assertRaisesRegex(ValueError, "oversized"):
+            app.read_response(response)
 
     def test_cancel_during_guest_wait_stops_worker_and_releases_slot(self):
         started = threading.Event()
@@ -625,14 +686,22 @@ class Lifecycle(unittest.TestCase):
                 token = json.loads((requests / "request.json").read_text())["token"]
                 app.write_json(
                     self.root / "responses" / vm / "result.json",
-                    {"token": token, "ok": True, "closurePreserved": True},
+                    {
+                        "token": token,
+                        "ok": True,
+                        "closurePreserved": True,
+                        "desktop": {"name": "Vector editor", "MimeType": "image/png;"},
+                    },
                 )
 
         with patch.object(app, "run", slot):
             self.assertEqual(self.host.run("install", "inkscape")["state"], "installed")
+        self.assertEqual(
+            self.host.run("list")["apps"][0]["desktop"], {"name": "Vector editor"}
+        )
 
     def test_waiting_delete_cannot_remove_reinstallation_on_the_same_slot(self):
-        with patch.object(self.host, "install_guest"):
+        with patch.object(self.host, "install_guest", return_value={}):
             self.host.run("install", "inkscape")
         waiting, proceed = threading.Event(), threading.Event()
         enter = self.host.run_slot
@@ -647,7 +716,7 @@ class Lifecycle(unittest.TestCase):
             ThreadPoolExecutor(max_workers=1) as pool,
             patch.object(self.host, "run_slot", delayed),
             patch.object(self.host, "destroy") as destroy,
-            patch.object(self.host, "install_guest"),
+            patch.object(self.host, "install_guest", return_value={}),
         ):
             delete = pool.submit(self.host.run, "delete", "inkscape")
             try:
