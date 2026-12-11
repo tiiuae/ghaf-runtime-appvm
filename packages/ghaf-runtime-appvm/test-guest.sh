@@ -100,6 +100,7 @@ test ! -L "$tmp/profiles/ghaf-runtime-app"
 request retry
 await_response retry
 jq -e '.token == "retry" and .ok == true and .closurePreserved == true' "$tmp/response/result.json" >/dev/null
+jq -e '.token == "retry" and .phase == "Activating application" and .downloadSize >= 0' "$tmp/response/progress.json" >/dev/null
 rm "$tmp/request/pending"
 request ready ready
 wait "$worker"
