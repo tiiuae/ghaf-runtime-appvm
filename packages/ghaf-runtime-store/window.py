@@ -58,8 +58,9 @@ class AppRow(Gtk.ListBoxRow):
         self.status = Gtk.Label(xalign=0, wrap=True)
         for label in (self.name, self.metadata, self.status):
             details.append(label)
-        self.spinner = Gtk.Spinner()
-        line.append(self.spinner)
+        self.progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER)
+        self.pulse_id = 0
+        line.append(self.progress)
         self.buttons = {}
         for verb, label in [
             ("install", "Install"),
@@ -103,8 +104,13 @@ class AppRow(Gtk.ListBoxRow):
         detail = self.message or (app.get("error") if not self.pending else None)
         self.status.set_text(f"{status} · {detail}" if detail else status)
         busy = bool(self.pending or state in ("installing", "deleting"))
-        self.spinner.set_visible(busy)
-        self.spinner.set_spinning(busy)
+        self.progress.set_visible(busy)
+        if busy and not self.pulse_id:
+            self.progress.pulse()
+            self.pulse_id = GLib.timeout_add(100, self.pulse)
+        elif not busy and self.pulse_id:
+            GLib.source_remove(self.pulse_id)
+            self.pulse_id = 0
 
         actions = set()
         if installing:
@@ -115,14 +121,14 @@ class AppRow(Gtk.ListBoxRow):
                 actions.add("install")
         elif state == "installed":
             actions.update(("launch", "delete"))
-        elif state == "deleting":
+        elif state in ("deleting", "slot unavailable"):
             actions.add("delete")
         else:
             actions.add("install")
             if state in ("available", "needs repair"):
                 actions.add("check")
             if app.get("vm"):
-                actions.add("cancel" if state == "failed" else "delete")
+                actions.add("delete")
         retry = self.failed_action == "install" or state in (
             "failed",
             "needs repair",
@@ -137,6 +143,13 @@ class AppRow(Gtk.ListBoxRow):
                     not self.pending or (verb == "cancel" and self.pending == "install")
                 )
             )
+
+    def pulse(self):
+        if self.catalog.closed or self.get_parent() is None:
+            self.pulse_id = 0
+            return GLib.SOURCE_REMOVE
+        self.progress.pulse()
+        return GLib.SOURCE_CONTINUE
 
     def action(self, verb):
         if (
@@ -274,6 +287,34 @@ class Catalog(Gtk.ApplicationWindow):
 
             self.poll_id = GLib.timeout_add(1000, poll)
 
+    def check_next(self, rows):
+        # Serialize cache lookups without blocking Install or an already installed app.
+        if self.closed:
+            return
+        for row in rows:
+            if row.app["state"] == "available" and not row.pending and not row.sequence:
+                break
+        else:
+            return
+        app_id = row.app["id"]
+        output = row.app["outPath"]
+        base = self.base
+
+        def checked(result, error):
+            if (
+                not self.closed
+                and self.app_rows.get(app_id) is row
+                and not row.sequence
+                and row.app["state"] == "available"
+                and row.app["outPath"] == output
+                and self.base == base
+            ):
+                row.message = error or check_status(result)
+                row.render()
+            self.check_next(rows)
+
+        background(lambda: request("check", app_id, output), checked)
+
     def refresh(self):
         if self.closed:
             return
@@ -281,7 +322,6 @@ class Catalog(Gtk.ApplicationWindow):
             self.refresh_pending = True
             return
         self.refreshing = True
-        self.reload.set_sensitive(False)
 
         def loaded(data, error):
             self.refreshing = False
@@ -293,6 +333,7 @@ class Catalog(Gtk.ApplicationWindow):
                 return
             if error is None:
                 apps = {app["id"]: app for app in data["apps"]}
+                checks = []
                 for app_id in self.app_rows.keys() - apps.keys():
                     self.rows.remove(self.app_rows.pop(app_id))
                 for app_id, app in apps.items():
@@ -300,26 +341,35 @@ class Catalog(Gtk.ApplicationWindow):
                     if row is None:
                         row = self.app_rows[app_id] = AppRow(self, app)
                         self.rows.append(row)
+                        if app["state"] == "available":
+                            checks.append(row)
                     elif (
                         self.base != data.get("baseRevision")
                         or row.app["outPath"] != app["outPath"]
                     ):
                         row.message = ""
                         row.failed_action = None
+                        if app["state"] == "available":
+                            checks.append(row)
+                    elif row.app["state"] != app["state"] and row.failed_action is None:
+                        row.message = ""
                     row.app = app
                     row.render()
-                used = sum(bool(app.get("vm")) for app in apps.values())
+                used = sum(
+                    bool(app.get("vm")) and app["state"] != "slot unavailable"
+                    for app in apps.values()
+                )
                 self.capacity.set_text(
                     f"{used} / {data['slotCount']} AppVM slots used"
                     if "slotCount" in data
                     else ""
                 )
                 self.base = data.get("baseRevision")
+                self.check_next(iter(checks))
                 self.rows.invalidate_filter()
             self.status.set_text(
                 error or ("" if self.app_rows else "No applications in the catalog.")
             )
-            self.reload.set_sensitive(True)
             self.schedule_poll()
 
         background(inventory, loaded)
