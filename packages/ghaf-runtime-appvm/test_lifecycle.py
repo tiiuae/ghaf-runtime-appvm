@@ -91,8 +91,15 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             self.host.run("list")
 
+    def test_disabling_catalog_updates_ignores_persisted_download(self):
+        online = self.root / "downloaded.json"
+        online.write_text(json.dumps({"schemaVersion": 1, "apps": [row("old")]}))
+        host = app.Host(self.root, self.config, self.catalog, online=online)
+        self.assertEqual(set(host.catalog_apps()), {"inkscape", "krita"})
+
     def test_catalog_refresh_between_check_and_install(self):
         online = self.root / "downloaded.json"
+        self.config["useOnlineCatalog"] = True
         self.host.online = online
         old = row("inkscape")["outPath"]
         selected = self.host.run("list")["apps"][0]

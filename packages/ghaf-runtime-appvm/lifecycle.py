@@ -175,9 +175,13 @@ class Host:
 
     def catalog_apps(self):
         try:
-            source = (
-                self.online if self.online and self.online.exists() else self.catalog
-            )
+            source = self.catalog
+            if (
+                self.config.get("useOnlineCatalog")
+                and self.online
+                and self.online.exists()
+            ):
+                source = self.online
             return read_catalog(source, self.config["system"])
         except FileNotFoundError:
             return {}
