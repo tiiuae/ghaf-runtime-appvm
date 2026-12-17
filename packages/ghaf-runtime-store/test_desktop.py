@@ -7,11 +7,11 @@ import tempfile
 import unittest
 from configparser import ConfigParser
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from desktop import sync_launchers
 from metadata import ICON_SIZE, clean_metadata, package_metadata
-from transport import read_command
+from transport import read_command, serve
 
 
 class DesktopTests(unittest.TestCase):
@@ -116,6 +116,26 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(
             clean_metadata({"name": "A\nExec=bad", "pixels": "A" * 5464}), {}
         )
+
+    def test_install_diagnostics_go_only_to_journal(self):
+        with (
+            patch("transport.socket.socket") as sock,
+            patch("transport.subprocess.run") as run,
+            patch("transport.sys.stderr", new_callable=io.StringIO) as journal,
+        ):
+            conn = sock.return_value.__enter__.return_value
+            conn.getpeername.return_value = (5, 1234)
+            conn.makefile.return_value = io.BytesIO(b'["install","mousepad"]\n')
+            run.return_value = Mock(
+                returncode=1,
+                stderr="Certificate request self-signature ok\nruntime AppVM: binary cache: unreachable\n",
+            )
+            serve(5)
+            self.assertIn("self-signature", journal.getvalue())
+            self.assertEqual(
+                json.loads(conn.sendall.call_args.args[0]),
+                {"error": "binary cache: unreachable"},
+            )
 
     def test_peer_and_request_boundary(self):
         conn = Mock()

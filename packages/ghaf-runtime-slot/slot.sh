@@ -33,7 +33,8 @@ if [[ $# != 2 ]]; then
   exit 2
 fi
 slot="$2"
-if ! ip=$(jq -er --arg slot "$slot" '.slotAddresses[$slot]' "$config"); then
+ip=$(jq -r --arg slot "$slot" '.slotAddresses[$slot] // empty' "$config")
+if [[ -z $ip ]] && ! [[ $1 == destroy && $slot =~ ^rtapp-[1-9][0-9]?-vm$ ]]; then
   echo "Unknown slot: $slot" >&2
   exit 2
 fi
@@ -64,7 +65,7 @@ prepare_share() {
   if [[ -e $share || -L $share ]] && ! rmdir -- "$share" 2>/dev/null; then
     mv -T -- "$share" "$shares/Archived ${previous:-unassigned} ($slot) $(cat /proc/sys/kernel/random/uuid)"
   fi
-  systemd-tmpfiles --create --prefix="$share"
+  install -d -m 0770 -o "$(stat -c %u "$shares")" -g users -- "$share"
   [[ -d $share && ! -L $share ]] || return 1
   sync -f "$shares"
   install -d -m 0700 "$ROOT/share-owners"
@@ -104,6 +105,10 @@ credential_matches() {
 case "$1" in
 start)
   systemctl start ghaf-runtime-issuer.service
+  if [[ -e $ROOT/release-usb-$slot ]]; then
+    /run/current-system/sw/bin/ghaf-device -t unix usb release --vm "$slot"
+    rm -- "$ROOT/release-usb-$slot"
+  fi
   prepare_share
   install -d -m 0755 "$ROOT/requests/$slot"
   ca="$ROOT/requests/$slot/ca-cert.pem"
@@ -163,9 +168,15 @@ stop) stop_slot ;;
 destroy)
   rm -f -- "$ROOT/trust/$slot/leaf.der" "$ROOT/trust/$slot/issuer.pem"
   sync -f "$ROOT"
-  stop_slot
+  if [[ -n $ip ]]; then
+    stop_slot
+    /run/current-system/sw/bin/ghaf-device -t unix usb release --vm "$slot"
+  else
+    # Device Manager only accepts configured VMs. Clear old selections before reuse.
+    touch "$ROOT/release-usb-$slot"
+    rm -f -- "$ROOT/enabled/$slot"
+  fi
   rm -rf -- "$ROOT/trust/$slot"
-  /run/current-system/sw/bin/ghaf-device -t unix usb release --vm "$slot"
   rm -f -- "$image" "$image.new" "/persist/storagevm/img/$slot.img" \
     "/persist/storagevm/img/$slot.img.new" "/persist/storagevm/img/$slot-store.img" \
     "/persist/storagevm/img/$slot-store.img.new" "/persist/storagevm/homes/$slot-home.img"

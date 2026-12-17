@@ -19,6 +19,8 @@ def row(name):
     return {
         "id": name,
         "name": name.title(),
+        "version": "1",
+        "description": "Test app",
         "system": "aarch64-linux",
         "outPath": path,
         "entryPoint": path + "/bin/" + name,
@@ -53,8 +55,51 @@ class Lifecycle(unittest.TestCase):
         check.start()
         self.addCleanup(check.stop)
 
+    def test_retired_slot_preserves_data_until_explicit_uninstall(self):
+        with patch.object(self.host, "install_guest", return_value={}):
+            self.host.run("install", "inkscape")
+        original = self.host.state.read_bytes()
+        self.config["slots"].remove("rtapp-1-vm")
+        self.host.run("recover")
+        self.assertEqual(self.host.run("list")["apps"][0]["state"], "slot unavailable")
+        self.assertEqual(self.host.state.read_bytes(), original)
+        for action in ("install", "launch", "check"):
+            with self.assertRaisesRegex(ValueError, "slot unavailable"):
+                self.host.run(action, "inkscape")
+        self.config["slots"].append("rtapp-1-vm")
+        self.assertEqual(self.host.run("list")["apps"][0]["state"], "installed")
+        self.config["slots"].remove("rtapp-1-vm")
+        with patch.object(self.host, "destroy") as destroy:
+            self.host.run("delete", "inkscape")
+            destroy.assert_called_once_with("rtapp-1-vm")
+        self.assertEqual(self.host.records(), {})
+
+    def test_guest_retries_only_unreachable_cache(self):
+        checks = [{"availability": state} for state in ("unreachable", "missing")]
+        with (
+            patch.object(app, "guest_closure", side_effect=checks),
+            patch.object(app.time, "sleep") as sleep,
+        ):
+            with self.assertRaisesRegex(ValueError, "binary cache: missing"):
+                app.install_output(row("inkscape"))
+            sleep.assert_called_once_with(1)
+
+    def test_reject_duplicate_catalog_entries(self):
+        self.catalog.write_text(
+            json.dumps({"schemaVersion": 1, "apps": [row("inkscape")] * 2})
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            self.host.run("list")
+
+    def test_disabling_catalog_updates_ignores_persisted_download(self):
+        online = self.root / "downloaded.json"
+        online.write_text(json.dumps({"schemaVersion": 1, "apps": [row("old")]}))
+        host = app.Host(self.root, self.config, self.catalog, online=online)
+        self.assertEqual(set(host.catalog_apps()), {"inkscape", "krita"})
+
     def test_catalog_refresh_between_check_and_install(self):
         online = self.root / "downloaded.json"
+        self.config["useOnlineCatalog"] = True
         self.host.online = online
         old = row("inkscape")["outPath"]
         selected = self.host.run("list")["apps"][0]
@@ -80,6 +125,7 @@ class Lifecycle(unittest.TestCase):
             **row("inkscape"),
             "version": "2",
             "outPath": row("inkscape2")["outPath"],
+            "entryPoint": row("inkscape2")["entryPoint"],
         }
         with patch.object(self.host, "install_guest", return_value={}):
             self.host.run("install", "inkscape")

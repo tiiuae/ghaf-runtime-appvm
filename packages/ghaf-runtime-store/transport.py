@@ -55,7 +55,11 @@ def serve(gui_cid):
                 check=False,
             )
             if result.returncode:
-                raise ValueError(result.stderr.strip()[-1024:] or "Operation failed")
+                print(result.stderr, file=sys.stderr, end="")
+                message = result.stderr.strip().splitlines()
+                if message and message[-1].startswith("runtime AppVM: "):
+                    raise ValueError(message[-1].removeprefix("runtime AppVM: ")[:512])
+                raise ValueError("Operation failed. See the host journal.")
             reply = json.loads(result.stdout)
         except (OSError, ValueError) as error:
             reply = {"error": str(error)}

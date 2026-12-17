@@ -47,6 +47,36 @@ def verify_app(app, system):
         raise ValueError("invalid application entry point")
 
 
+def read_catalog(path, system):
+    catalog = json.loads(path.read_text())
+    if (
+        not isinstance(catalog, dict)
+        or catalog.get("schemaVersion") != 1
+        or not isinstance(catalog.get("apps"), list)
+    ):
+        raise ValueError("unsupported application catalog")
+    apps = {}
+    for app in catalog["apps"]:
+        fields = (
+            "id",
+            "name",
+            "description",
+            "version",
+            "system",
+            "outPath",
+            "entryPoint",
+        )
+        if not isinstance(app, dict) or not all(
+            isinstance(app.get(k), str) for k in fields
+        ):
+            raise ValueError("invalid catalog entry")
+        verify_app(app, app["system"])
+        if app["id"] in apps:
+            raise ValueError("duplicate application identifier")
+        apps[app["id"]] = {k: app[k] for k in fields}
+    return {key: app for key, app in apps.items() if app["system"] == system}
+
+
 def write_json(path, data, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
@@ -145,19 +175,16 @@ class Host:
 
     def catalog_apps(self):
         try:
-            source = (
-                self.online if self.online and self.online.exists() else self.catalog
-            )
-            catalog = json.loads(source.read_text())
+            source = self.catalog
+            if (
+                self.config.get("useOnlineCatalog")
+                and self.online
+                and self.online.exists()
+            ):
+                source = self.online
+            return read_catalog(source, self.config["system"])
         except FileNotFoundError:
             return {}
-        if catalog["schemaVersion"] != 1:
-            raise ValueError("unsupported application catalog")
-        return {
-            row["id"]: row
-            for row in catalog["apps"]
-            if row["system"] == self.config["system"]
-        }
 
     def free_slot(self, records):
         used = {item["vm"] for item in records.values()}
@@ -370,7 +397,13 @@ class Host:
                 for name, app in catalog.items()
             }
             for name, rec in records.items():
-                if rec["state"] in ("installing", "failed"):
+                if rec["vm"] not in self.config["slots"] and rec["state"] != "deleting":
+                    rec = dict(
+                        rec,
+                        state="slot unavailable",
+                        error="Restore the previous slot count to keep your data, or uninstall and reinstall.",
+                    )
+                elif rec["state"] in ("installing", "failed"):
                     rec = self.install_status(name)
                 if rec:
                     fields = {
@@ -409,6 +442,11 @@ class Host:
             for name, rec in records.items():
                 if rec["state"] == "deleting":
                     self.run_slot("recover", name, rec, None)
+                elif rec["vm"] not in self.config["slots"]:
+                    print(
+                        f"{name}: slot {rec['vm']} is absent from this image",
+                        file=sys.stderr,
+                    )
                 elif rec["state"] in ("installing", "failed"):
                     self.install_status(name)
             return {"recovered": True}
@@ -537,6 +575,8 @@ class Host:
                 self.destroy(vm)
                 self.save_record(app_id, None)
                 return {"id": app_id, "state": "available", "vm": None}
+            if vm not in self.config["slots"]:
+                raise ValueError("slot unavailable in this image")
             if rec["state"] == "deleting":
                 raise ValueError("application is being deleted and is not installed")
             app = self.lookup(records, app_id, expect_output)
@@ -718,6 +758,12 @@ INSTALL_PHASES = (
 def install_output(app, progress=lambda *_: None, host_free=None):
     progress("Checking dependencies")
     result = guest_closure(app)
+    # network-online can precede working DNS on a cold guest boot.
+    for delay in (1, 2, 4):
+        if result["availability"] != "unreachable":
+            break
+        time.sleep(delay)
+        result = guest_closure(app)
     if result["availability"] != "available":
         raise ValueError("binary cache: " + result["availability"])
     if host_free is not None and result["requiredBytes"] > host_free:
@@ -834,19 +880,33 @@ def main():
         parser = argparse.ArgumentParser(prog="ghaf-runtime-appvm")
         parser.add_argument(
             "action",
-            choices=["list", "check", "install", "launch", "delete", "recover"],
+            choices=[
+                "list",
+                "check",
+                "install",
+                "launch",
+                "delete",
+                "recover",
+                "validate",
+            ],
         )
         parser.add_argument("id", nargs="?")
         parser.add_argument("--expect-output", metavar="PATH")
         args = parser.parse_args()
         if args.expect_output is not None and args.action not in ("check", "install"):
             parser.error("--expect-output applies only to check or install")
+        config = json.loads((CONFIG / "config.json").read_text())
+        if args.action == "validate":
+            if not args.id:
+                parser.error("expected a catalog file")
+            if not read_catalog(Path(args.id), config["system"]):
+                raise ValueError("catalog has no apps for this architecture")
+            return
         if args.action in ("list", "recover"):
             if args.id is not None:
                 parser.error("this operation takes no application id")
         elif args.id is None or not APP_ID.fullmatch(args.id):
             parser.error("expected a valid application id")
-        config = json.loads((CONFIG / "config.json").read_text())
         host = Host(
             ROOT,
             config,
